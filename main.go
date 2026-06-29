@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -18,144 +18,185 @@ import (
 )
 
 var client *mongo.Client
-var err error
 var bookDatabase *mongo.Database
 var bookCollection *mongo.Collection
 
-func createBook(w http.ResponseWriter, r *http.Request) {
-	reqBody, _ := ioutil.ReadAll(r.Body)
-	var createBook model.Book
-	err := json.Unmarshal(reqBody, &createBook)
+func writeErrorResponse(w http.ResponseWriter, statusCode int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	resp := model.CustomResponse{
+		Status:  false,
+		Message: message,
+	}
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		log.Printf("failed to encode error response: %v", err)
+	}
+}
 
+func writeSuccessResponse(w http.ResponseWriter, message string, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	resp := model.CustomResponse{
+		Status:  true,
+		Message: message,
+		Data:    data,
+	}
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		log.Printf("failed to encode success response: %v", err)
+	}
+}
+
+func createBook(w http.ResponseWriter, r *http.Request) {
+	reqBody, err := io.ReadAll(r.Body)
 	if err != nil {
-		fmt.Fprint(w, "Something went wrong")
+		writeErrorResponse(w, http.StatusBadRequest, "Failed to read request body")
+		return
+	}
+
+	var createBook model.Book
+	if err := json.Unmarshal(reqBody, &createBook); err != nil {
+		writeErrorResponse(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
 	bookResult, err := bookCollection.InsertOne(context.TODO(), createBook)
 	if err != nil {
-		log.Fatal(err)
+		log.Printf("failed to insert book: %v", err)
+		writeErrorResponse(w, http.StatusInternalServerError, "Failed to create book")
+		return
 	}
 	fmt.Println(bookResult.InsertedID)
-	fmt.Fprint(w, "Book Successfully Created")
+	writeSuccessResponse(w, "Book successfully created", nil)
 }
+
 func getBooks(w http.ResponseWriter, r *http.Request) {
 	var books []model.Book
 
 	data, err := bookCollection.Find(context.TODO(), bson.M{})
 	if err != nil {
-		log.Fatal(err)
+		log.Printf("failed to query books: %v", err)
+		writeErrorResponse(w, http.StatusInternalServerError, "Failed to fetch books")
+		return
 	}
 	defer data.Close(context.TODO())
+
 	for data.Next(context.TODO()) {
 		var book model.Book
-
 		if err := data.Decode(&book); err != nil {
-			log.Fatal(err)
-
+			log.Printf("failed to decode book: %v", err)
+			writeErrorResponse(w, http.StatusInternalServerError, "Failed to decode book data")
+			return
 		}
 		books = append(books, book)
 	}
-	response := model.CustomResponse{
-		Status:  true,
-		Message: "Books fetched successfully",
-		Data:    books,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
-}
-func getBook(w http.ResponseWriter, r *http.Request) {
-	var book model.Book
-	vars := mux.Vars(r)
-	idStr := vars["id"]
-	id, _ := primitive.ObjectIDFromHex(idStr)
-	data := bookCollection.FindOne(context.TODO(), bson.M{"_id": id})
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	if err := data.Decode(&book); err != nil {
-		log.Fatal(err)
-
-	}
-
-	response := model.CustomResponse{
-		Status:  true,
-		Message: "Book fetched successfully",
-		Data:    book,
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
-}
-func deleteBook(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	idStr := vars["id"]
-	id, _ := primitive.ObjectIDFromHex(idStr)
-	data, err := bookCollection.DeleteOne(context.TODO(), bson.M{"_id": id})
-	if err != nil {
-		http.Error(w, "DataBase Error", http.StatusInternalServerError)
-	}
-	if data.DeletedCount == 0 {
-		response := model.CustomResponse{
-			Status:  false,
-			Message: "Book Not Found",
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(response)
+	if err := data.Err(); err != nil {
+		log.Printf("cursor iteration error: %v", err)
+		writeErrorResponse(w, http.StatusInternalServerError, "Failed to fetch books")
 		return
 	}
 
-	response := model.CustomResponse{
-		Status:  true,
-		Message: "Book deleted successfully",
+	writeSuccessResponse(w, "Books fetched successfully", books)
+}
+
+func getBook(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	idStr := vars["id"]
+	id, err := primitive.ObjectIDFromHex(idStr)
+	if err != nil {
+		writeErrorResponse(w, http.StatusBadRequest, "Invalid book ID format")
+		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+
+	var book model.Book
+	if err := bookCollection.FindOne(context.TODO(), bson.M{"_id": id}).Decode(&book); err != nil {
+		if err == mongo.ErrNoDocuments {
+			writeErrorResponse(w, http.StatusNotFound, "Book not found")
+			return
+		}
+		log.Printf("failed to fetch book: %v", err)
+		writeErrorResponse(w, http.StatusInternalServerError, "Failed to fetch book")
+		return
+	}
+
+	writeSuccessResponse(w, "Book fetched successfully", book)
+}
+
+func deleteBook(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	idStr := vars["id"]
+	id, err := primitive.ObjectIDFromHex(idStr)
+	if err != nil {
+		writeErrorResponse(w, http.StatusBadRequest, "Invalid book ID format")
+		return
+	}
+
+	data, err := bookCollection.DeleteOne(context.TODO(), bson.M{"_id": id})
+	if err != nil {
+		log.Printf("failed to delete book: %v", err)
+		writeErrorResponse(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	if data.DeletedCount == 0 {
+		writeErrorResponse(w, http.StatusNotFound, "Book not found")
+		return
+	}
+
+	writeSuccessResponse(w, "Book deleted successfully", nil)
 }
 
 func updateBook(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	idStr := vars["id"]
-	reqBody, _ := ioutil.ReadAll(r.Body)
-	var updateBookProps model.Book
-	err := json.Unmarshal(reqBody, &updateBookProps)
+	id, err := primitive.ObjectIDFromHex(idStr)
 	if err != nil {
-		fmt.Fprint(w, "Something went wrong")
+		writeErrorResponse(w, http.StatusBadRequest, "Invalid book ID format")
 		return
 	}
-	id, _ := primitive.ObjectIDFromHex(idStr)
+
+	reqBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeErrorResponse(w, http.StatusBadRequest, "Failed to read request body")
+		return
+	}
+
+	var updateBookProps model.Book
+	if err := json.Unmarshal(reqBody, &updateBookProps); err != nil {
+		writeErrorResponse(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
 	data, err := bookCollection.UpdateOne(context.TODO(), bson.M{"_id": id}, bson.D{
 		{Key: "$set", Value: updateBookProps},
 	})
 	if err != nil {
-		log.Fatal(err)
+		log.Printf("failed to update book: %v", err)
+		writeErrorResponse(w, http.StatusInternalServerError, "Failed to update book")
+		return
 	}
-	fmt.Println(data.MatchedCount)
-	response := map[string]interface{}{
-		"status":  true,
-		"message": "Book updated successfully",
+	if data.MatchedCount == 0 {
+		writeErrorResponse(w, http.StatusNotFound, "Book not found")
+		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+
+	writeSuccessResponse(w, "Book updated successfully", nil)
 }
+
 func main() {
-
-	// Use the SetServerAPIOptions() method to set the Stable API version to 1
-
 	serverAPI := options.ServerAPI(options.ServerAPIVersion1)
 	opts := options.Client().ApplyURI(os.Getenv("MONGODB")).SetServerAPIOptions(serverAPI)
 
-	// Create a new client and connect to the server
+	var err error
 	client, err = mongo.Connect(context.TODO(), opts)
 	if err != nil {
-		panic(err)
+		log.Fatalf("failed to connect to MongoDB: %v", err)
 	}
-	// dotenv
+	defer func() {
+		if err := client.Disconnect(context.TODO()); err != nil {
+			log.Printf("failed to disconnect from MongoDB: %v", err)
+		}
+	}()
 
-	// Send a ping to confirm a successful connection
 	if err := client.Database("admin").RunCommand(context.TODO(), bson.D{{Key: "ping", Value: 1}}).Err(); err != nil {
-		panic(err)
+		log.Fatalf("failed to ping MongoDB: %v", err)
 	}
 	fmt.Println("Pinged your deployment. You successfully connected to MongoDB!")
 	bookDatabase = client.Database("Book")
@@ -175,10 +216,4 @@ func main() {
 	}
 	fmt.Println(port)
 	log.Fatal(http.ListenAndServe("0.0.0.0:"+port, myRoute))
-	defer func() {
-		if err = client.Disconnect(context.TODO()); err != nil {
-			panic(err)
-		}
-	}()
-
 }
