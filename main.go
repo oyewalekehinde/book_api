@@ -1,18 +1,16 @@
 package main
 
 import (
+	"book_api/helpers"
 	model "book_api/models"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"os"
 
 	"github.com/gorilla/mux"
 	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -23,21 +21,18 @@ var bookDatabase *mongo.Database
 var bookCollection *mongo.Collection
 
 func createBook(w http.ResponseWriter, r *http.Request) {
-	reqBody, _ := ioutil.ReadAll(r.Body)
-	var createBook model.Book
-	err := json.Unmarshal(reqBody, &createBook)
-
-	if err != nil {
-		fmt.Fprint(w, "Something went wrong")
+	var book model.Book
+	if err := helpers.DecodeRequestBody(r, &book); err != nil {
+		helpers.SendError(w, http.StatusBadRequest, "Something went wrong")
 		return
 	}
 
-	bookResult, err := bookCollection.InsertOne(context.TODO(), createBook)
+	bookResult, err := bookCollection.InsertOne(context.TODO(), book)
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println(bookResult.InsertedID)
-	fmt.Fprint(w, "Book Successfully Created")
+	helpers.SendSuccess(w, "Book Successfully Created", nil)
 }
 func getBooks(w http.ResponseWriter, r *http.Request) {
 	var books []model.Book
@@ -52,79 +47,59 @@ func getBooks(w http.ResponseWriter, r *http.Request) {
 
 		if err := data.Decode(&book); err != nil {
 			log.Fatal(err)
-
 		}
 		books = append(books, book)
 	}
-	response := model.CustomResponse{
-		Status:  true,
-		Message: "Books fetched successfully",
-		Data:    books,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	helpers.SendSuccess(w, "Books fetched successfully", books)
 }
 func getBook(w http.ResponseWriter, r *http.Request) {
-	var book model.Book
-	vars := mux.Vars(r)
-	idStr := vars["id"]
-	id, _ := primitive.ObjectIDFromHex(idStr)
-	data := bookCollection.FindOne(context.TODO(), bson.M{"_id": id})
+	id, err := helpers.ParseObjectID(r, "id")
 	if err != nil {
-		log.Fatal(err)
-	}
-
-	if err := data.Decode(&book); err != nil {
-		log.Fatal(err)
-
-	}
-
-	response := model.CustomResponse{
-		Status:  true,
-		Message: "Book fetched successfully",
-		Data:    book,
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
-}
-func deleteBook(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	idStr := vars["id"]
-	id, _ := primitive.ObjectIDFromHex(idStr)
-	data, err := bookCollection.DeleteOne(context.TODO(), bson.M{"_id": id})
-	if err != nil {
-		http.Error(w, "DataBase Error", http.StatusInternalServerError)
-	}
-	if data.DeletedCount == 0 {
-		response := model.CustomResponse{
-			Status:  false,
-			Message: "Book Not Found",
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(response)
+		helpers.SendError(w, http.StatusBadRequest, "Invalid book ID")
 		return
 	}
 
-	response := model.CustomResponse{
-		Status:  true,
-		Message: "Book deleted successfully",
+	var book model.Book
+	if err := bookCollection.FindOne(context.TODO(), bson.M{"_id": id}).Decode(&book); err != nil {
+		helpers.SendError(w, http.StatusNotFound, "Book Not Found")
+		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+
+	helpers.SendSuccess(w, "Book fetched successfully", book)
+}
+func deleteBook(w http.ResponseWriter, r *http.Request) {
+	id, err := helpers.ParseObjectID(r, "id")
+	if err != nil {
+		helpers.SendError(w, http.StatusBadRequest, "Invalid book ID")
+		return
+	}
+
+	data, err := bookCollection.DeleteOne(context.TODO(), bson.M{"_id": id})
+	if err != nil {
+		helpers.SendError(w, http.StatusInternalServerError, "Database Error")
+		return
+	}
+	if data.DeletedCount == 0 {
+		helpers.SendError(w, http.StatusNotFound, "Book Not Found")
+		return
+	}
+
+	helpers.SendSuccess(w, "Book deleted successfully", nil)
 }
 
 func updateBook(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	idStr := vars["id"]
-	reqBody, _ := ioutil.ReadAll(r.Body)
-	var updateBookProps model.Book
-	err := json.Unmarshal(reqBody, &updateBookProps)
+	id, err := helpers.ParseObjectID(r, "id")
 	if err != nil {
-		fmt.Fprint(w, "Something went wrong")
+		helpers.SendError(w, http.StatusBadRequest, "Invalid book ID")
 		return
 	}
-	id, _ := primitive.ObjectIDFromHex(idStr)
+
+	var updateBookProps model.Book
+	if err := helpers.DecodeRequestBody(r, &updateBookProps); err != nil {
+		helpers.SendError(w, http.StatusBadRequest, "Something went wrong")
+		return
+	}
+
 	data, err := bookCollection.UpdateOne(context.TODO(), bson.M{"_id": id}, bson.D{
 		{Key: "$set", Value: updateBookProps},
 	})
@@ -132,12 +107,7 @@ func updateBook(w http.ResponseWriter, r *http.Request) {
 		log.Fatal(err)
 	}
 	fmt.Println(data.MatchedCount)
-	response := map[string]interface{}{
-		"status":  true,
-		"message": "Book updated successfully",
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	helpers.SendSuccess(w, "Book updated successfully", nil)
 }
 func main() {
 
